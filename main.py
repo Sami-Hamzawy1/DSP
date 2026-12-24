@@ -1,10 +1,10 @@
 import tkinter as tk
 from tkinter import filedialog, messagebox
-from tkinter import ttk
 import os
 import matplotlib.pyplot as plt
 
-from reader import read_signal_from_file
+from lab_tools import LabTools
+from reader import read_indexed_signal
 from operations import (
     add_signals,
     multiply_signal,
@@ -18,18 +18,19 @@ class DSPApp:
 
     def __init__(self, root):
         self.root = root
-        self.root.title("Digital Signal Processing - Task 1")
+        self.root.title("Digital Signal Processing")
         self.root.geometry("1000x700")
 
         self.signals = []
 
         self.create_gui()
+        self.lab_tools = LabTools(self)
 
     def create_gui(self):
 
         title = tk.Label(
             self.root,
-            text="Digital Signal Processing - Task 1",
+            text="Digital Signal Processing",
             font=("Arial", 20, "bold")
         )
 
@@ -65,7 +66,8 @@ class DSPApp:
             file_frame,
             height=5,
             width=70,
-            selectmode=tk.EXTENDED
+            selectmode=tk.EXTENDED,
+            exportselection=False,
         )
 
         self.signal_list.grid(
@@ -281,7 +283,7 @@ class DSPApp:
 
         try:
 
-            indices, values = read_signal_from_file(filename)
+            indices, values, periodic = read_indexed_signal(filename)
 
             signal_name = os.path.basename(filename)
 
@@ -289,7 +291,8 @@ class DSPApp:
                 {
                     "name": signal_name,
                     "indices": indices,
-                    "values": values
+                    "values": values,
+                    "periodic": periodic,
                 }
             )
 
@@ -312,18 +315,20 @@ class DSPApp:
 
 
 
-    def display_signal(self, indices, values, title):
+    def display_signal(self, indices, values, title, *, x_label="n", fft_values=None):
 
         plt.figure(figsize=(9, 5))
 
-        plt.stem(
-            indices,
-            values
-        )
+        if fft_values is None:
+            plt.stem(indices, values)
+        else:
+            plt.plot(indices, values, label="Direct convolution")
+            plt.plot(indices, fft_values, "--", label="Frequency-domain convolution")
+            plt.legend()
 
         plt.title(title)
 
-        plt.xlabel("n")
+        plt.xlabel(x_label)
 
         plt.ylabel("Amplitude")
 

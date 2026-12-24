@@ -59,3 +59,27 @@ def fold_signal(indices, values):
     new_values = [item[1] for item in paired]
 
     return new_indices, new_values
+
+
+def dense_signal(signal):
+    """Return the first index and consecutive samples, filling gaps with zero."""
+    indices, values = signal
+    if not indices or len(indices) != len(values):
+        raise ValueError("A signal must have at least one indexed sample.")
+    if len(indices) != len(set(indices)):
+        raise ValueError("Signal indices must be unique.")
+
+    first_index = min(indices)
+    samples = [0.0] * (max(indices) - first_index + 1)
+    for index, value in zip(indices, values):
+        samples[index - first_index] = value
+    return first_index, samples
+
+
+def convolve_samples(first, second):
+    """Compute full linear convolution of two consecutive sample sequences."""
+    result = [0.0] * (len(first) + len(second) - 1)
+    for first_index, first_value in enumerate(first):
+        for second_index, second_value in enumerate(second):
+            result[first_index + second_index] += first_value * second_value
+    return result
