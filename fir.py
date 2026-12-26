@@ -1,12 +1,23 @@
 from dataclasses import dataclass
-from math import ceil, cos, isfinite, pi, sin, tau
+from itertools import pairwise
+from math import ceil, inf
+from pathlib import Path
 
+import numpy as np
 from numpy.fft import irfft, rfft
 
 from operations import convolve_samples, dense_signal
 
 
-FILTER_TYPES = ("Low pass", "High pass", "Band pass", "Band stop")
+# Each filter lists its gain at Nyquist and the signs of its passband edges.
+# An edge sign also determines the cutoff shift by half a transition band.
+FILTERS = {
+    "low pass": (0.0, (1,)),
+    "high pass": (1.0, (-1,)),
+    "band pass": (0.0, (-1, 1)),
+    "band stop": (1.0, (1, -1)),
+}
+FILTER_TYPES = tuple(name.capitalize() for name in FILTERS)
 
 # Maximum stopband attenuation, transition-width factor, and window name.
 WINDOWS = (
@@ -28,17 +39,14 @@ class FIRSpec:
 
 
 def read_fir_spec(filename):
-    settings = {}
-    with open(filename, encoding="utf-8-sig") as file:
-        for line in file:
-            if line.strip():
-                name, value = line.split("=", 1)
-                settings[name.strip().casefold()] = value.strip()
-
+    lines = Path(filename).read_text(encoding="utf-8-sig").splitlines()
+    fields = (line.split("=", 1) for line in lines if line.strip())
+    settings = {name.strip().casefold(): value.strip() for name, value in fields}
     try:
-        band_filter = settings["filtertype"].casefold().startswith("band ")
+        filter_type = settings["filtertype"]
+        band_filter = filter_type.casefold().startswith("band ")
         return FIRSpec(
-            settings["filtertype"],
+            filter_type,
             float(settings["fs"]),
             float(settings["stopbandattenuation"]),
             float(settings["transitionband"]),
@@ -51,75 +59,48 @@ def read_fir_spec(filename):
 
 def design_fir(spec):
     """Return centered FIR indices, coefficients, and the chosen window."""
-    filter_type = spec.filter_type.casefold()
-    if filter_type not in {name.casefold() for name in FILTER_TYPES}:
+    filter_rule = FILTERS.get(spec.filter_type.casefold())
+    if filter_rule is None:
         raise ValueError("Choose a low-pass, high-pass, band-pass, or band-stop filter.")
-    if not all(
-        isfinite(value) and value > 0
-        for value in (spec.sampling_frequency, spec.transition_band, spec.cutoff)
-    ):
-        raise ValueError("Sampling frequency, transition width, and cutoff must be positive and finite.")
-    if not isfinite(spec.attenuation) or not 0 <= spec.attenuation <= WINDOWS[-1][0]:
+    nyquist_gain, edge_signs = filter_rule
+
+    sampling_frequency = spec.sampling_frequency
+    transition = spec.transition_band
+    if not (0 < sampling_frequency < inf and 0 < transition < inf):
+        raise ValueError("Sampling frequency and transition width must be positive and finite.")
+    if not 0 <= spec.attenuation <= WINDOWS[-1][0]:
         raise ValueError("The lab windows support attenuation from 0 to 74 dB.")
 
-    half_transition = spec.transition_band / 2
-    if filter_type in ("low pass", "band stop"):
-        lower = spec.cutoff + half_transition
-    else:
-        lower = spec.cutoff - half_transition
-
-    edges = [lower]
-    if filter_type.startswith("band "):
-        if spec.upper_cutoff is None or not isfinite(spec.upper_cutoff):
-            raise ValueError("Enter a finite upper cutoff for the band filter.")
-        if spec.upper_cutoff <= spec.cutoff:
-            raise ValueError("The upper cutoff must exceed the lower cutoff.")
-        adjustment = half_transition if filter_type == "band pass" else -half_transition
-        edges.append(spec.upper_cutoff + adjustment)
-
-    nyquist = spec.sampling_frequency / 2
-    original_upper = spec.upper_cutoff if len(edges) == 2 else spec.cutoff
-    if original_upper >= nyquist or any(not 0 < edge < nyquist for edge in edges):
-        raise ValueError("Cutoffs and adjusted band edges must lie below Nyquist and above zero.")
-    if len(edges) == 2 and edges[0] >= edges[1]:
-        raise ValueError("The transition width leaves no band between the adjusted cutoffs.")
+    nyquist = sampling_frequency / 2
+    cutoffs = (spec.cutoff, spec.upper_cutoff) if len(edge_signs) == 2 else (spec.cutoff,)
+    if None in cutoffs or not ordered_cutoffs(cutoffs, nyquist):
+        raise ValueError("Enter cutoffs in increasing order between zero and the Nyquist frequency.")
+    edges = [cutoff + sign * transition / 2 for cutoff, sign in zip(cutoffs, edge_signs)]
+    if not ordered_cutoffs(edges, nyquist):
+        raise ValueError("Adjusted cutoffs must be in increasing order between zero and Nyquist.")
 
     _, factor, window = next(row for row in WINDOWS if spec.attenuation <= row[0])
-    length = ceil(factor * spec.sampling_frequency / spec.transition_band)
-    if length % 2 == 0:
-        length += 1
-    half_length = length // 2
-
-    normalized_edges = [frequency / spec.sampling_frequency for frequency in edges]
-    half = [
-        ideal_response(index, normalized_edges, filter_type) * window_value(index, length, window)
-        for index in range(half_length + 1)
-    ]
-    return list(range(-half_length, half_length + 1)), half[:0:-1] + half, window
+    half_length = ceil(factor * sampling_frequency / transition) // 2
+    indices = np.arange(-half_length, half_length + 1)  # Include zero for an odd tap count.
+    ideal_response = nyquist_gain * (indices == 0)
+    for edge, sign in zip(edges, edge_signs):
+        cutoff = edge / sampling_frequency
+        ideal_response += sign * 2 * cutoff * np.sinc(2 * cutoff * indices)
+    taps = ideal_response * window_values(indices, window)
+    return indices.tolist(), taps.tolist(), window
 
 
-def ideal_response(index, edges, filter_type):
-    def low_pass(cutoff):
-        return sin(tau * cutoff * index) / (pi * index) if index else 2 * cutoff
-
-    response = low_pass(edges[0])
-    if len(edges) == 2:
-        response = low_pass(edges[1]) - response
-    if filter_type in ("high pass", "band stop"):
-        response = (1 if index == 0 else 0) - response
-    return response
+def ordered_cutoffs(cutoffs, nyquist):
+    return all(left < right for left, right in pairwise((0, *cutoffs, nyquist)))
 
 
-def window_value(index, length, window):
-    if index == 0 or window == "Rectangular":
+def window_values(indices, window):
+    if window == "Rectangular":
         return 1.0
     if window == "Blackman":
-        angle = tau * index / (length - 1)
-        return 0.42 + 0.5 * cos(angle) + 0.08 * cos(2 * angle)
-    angle = tau * index / length
-    if window == "Hanning":
-        return 0.5 + 0.5 * cos(angle)
-    return 0.54 + 0.46 * cos(angle)
+        return np.blackman(len(indices))
+    weight = 0.5 if window == "Hanning" else 0.54
+    return weight + (1 - weight) * np.cos(2 * np.pi * indices / len(indices))
 
 
 def apply_fir(signal, kernel):

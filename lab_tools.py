@@ -1,14 +1,19 @@
-from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, ttk
 
-from correlation import delay_from_correlation, normalized_correlation, template_score
+from correlation import classify_templates, correlate_signals, delay_from_correlation
 from fir import FILTER_TYPES, FIRSpec, apply_fir, design_fir, read_fir_spec
-from operations import dense_signal
-from reader import compare_signal, read_signal_from_file, write_signal_to_file
+from lab_tests import format_results, run_lab7_tests, run_lab8_tests
+from reader import (
+    EOG_FIXTURES,
+    compare_signal,
+    read_eog_samples,
+    read_eog_templates,
+    read_signal_from_file,
+    write_signal_to_file,
+)
 
 
-EOG_FIXTURES = Path(__file__).resolve().parent / "Lab7" / "Correlation Task Files" / "point3 Files"
 TEXT_FILES = [("Text files", "*.txt"), ("All files", "*.*")]
 
 
@@ -37,48 +42,36 @@ class LabTools:
         menu.add_cascade(label="Lab 8", menu=filtering)
         self.root.configure(menu=menu)
 
-    def selected_signals(self):
-        return [self.app.signals[index] for index in self.app.signal_list.curselection()]
-
     def correlation_for_selection(self):
-        selected = self.selected_signals()
+        selected = self.app.selected_signals()
         if len(selected) != 2:
             raise ValueError("Select two indexed signals. The first loaded signal is the reference.")
 
         first, second = selected
-        first_start, first_values = dense_signal((first["indices"], first["values"]))
-        second_start, second_values = dense_signal((second["indices"], second["values"]))
-        periodic = first["periodic"] and second["periodic"]
-        values = normalized_correlation(first_values, second_values, periodic=periodic)
-        start = second_start - first_start
-        lags = list(range(start, start + len(values)))
-        return lags, values
-
-    def correlate(self):
-        try:
-            lags, values = self.correlation_for_selection()
-        except ValueError as error:
-            messagebox.showerror("Correlation", str(error), parent=self.root)
-            return
-
-        self.correlation_result = {"Normalized correlation": (lags, values)}
-        self.app.display_signal(lags, values, "Normalized cross-correlation", x_label="Lag (samples)")
+        return correlate_signals(
+            (first["indices"], first["values"], first["periodic"]),
+            (second["indices"], second["values"], second["periodic"]),
+        )
 
     def estimate_delay(self):
+        self.correlate(with_delay=True)
+
+    def correlate(self, *, with_delay=False):
+        title = "Normalized cross-correlation"
         try:
             lags, values = self.correlation_for_selection()
-            frequency = simpledialog.askfloat(
-                "Time delay", "Sampling frequency (Hz)", parent=self.root
-            )
-            if frequency is None:
-                return
-            delay = delay_from_correlation(lags, values, frequency)
+            if with_delay:
+                frequency = FrequencyDialog(self.root, "Time delay", "Estimate delay").show()
+                if frequency is None:
+                    return
+                delay = delay_from_correlation(lags, values, frequency)
+                title = f"Time delay: {delay:.6g} s"
         except ValueError as error:
-            messagebox.showerror("Time delay", str(error), parent=self.root)
+            messagebox.showerror("Time delay" if with_delay else "Correlation", str(error), parent=self.root)
             return
 
         self.correlation_result = {"Normalized correlation": (lags, values)}
-        self.app.display_signal(lags, values, f"Time delay: {delay:.6g} s", x_label="Lag (samples)")
+        self.app.display_signal(lags, values, title, x_label="Lag (samples)")
 
     def classify_eog(self):
         filename = filedialog.askopenfilename(
@@ -91,25 +84,31 @@ class LabTools:
             return
 
         try:
-            samples = read_eog_samples(Path(filename))
-            scores = {}
-            for directory, label in (("Class 1", "Down (Class 1)"), ("Class 2", "Up (Class 2)")):
-                templates = sorted((EOG_FIXTURES / directory).glob("*.txt"))
-                if not templates:
-                    raise ValueError(f"No training files found for {label}.")
-                scores[label] = template_score(samples, (read_eog_samples(path) for path in templates))
+            samples = read_eog_samples(filename)
+            templates = {label: examples.values() for label, examples in read_eog_templates().items()}
+            match, scores = classify_templates(samples, templates)
         except (OSError, ValueError) as error:
             messagebox.showerror("EOG classification", str(error), parent=self.root)
             return
 
-        match = max(scores, key=scores.get) if len(set(scores.values())) > 1 else "Tie"
         summary = "\n".join(f"{label}: {score:.6f}" for label, score in scores.items())
         messagebox.showinfo("EOG classification", f"{match}\n\n{summary}", parent=self.root)
 
+    def test_lab7(self):
+        self.show_test_results("Lab 7 tests", run_lab7_tests())
+
+    def test_lab8(self):
+        self.show_test_results("Lab 8 tests", run_lab8_tests())
+
+    def show_test_results(self, title, results):
+        failed = any(result.passed is False for result in results)
+        show = messagebox.showwarning if failed else messagebox.showinfo
+        show(title, format_results(results), parent=self.root)
+
     def design_manually(self):
-        dialog = FIRDialog(self.root, title="FIR filter specifications")
-        if dialog.result is not None:
-            self.run_fir(dialog.result)
+        spec = FIRDialog(self.root, "FIR filter specifications", "Design filter").show()
+        if spec is not None:
+            self.run_fir(spec)
 
     def design_from_file(self):
         filename = filedialog.askopenfilename(
@@ -125,7 +124,7 @@ class LabTools:
         self.run_fir(spec)
 
     def run_fir(self, spec):
-        selected = self.selected_signals()
+        selected = self.app.selected_signals()
         if len(selected) > 1:
             messagebox.showerror(
                 "FIR filtering", "Select one signal to filter or clear the selection to design coefficients.",
@@ -136,13 +135,15 @@ class LabTools:
         try:
             indices, values, window = design_fir(spec)
             coefficients = (indices, values)
+            plot_indices, plot_values = coefficients
+            fast = None
             results = {}
             if selected:
                 signal = selected[0]
-                output_indices, direct, fast = apply_fir((signal["indices"], signal["values"]), coefficients)
+                plot_indices, plot_values, fast = apply_fir((signal["indices"], signal["values"]), coefficients)
                 results = {
-                    "Direct convolution": (output_indices, direct),
-                    "Frequency-domain convolution": (output_indices, fast),
+                    "Direct convolution": (plot_indices, plot_values),
+                    "Frequency-domain convolution": (plot_indices, fast),
                 }
         except ValueError as error:
             messagebox.showerror("FIR filtering", str(error), parent=self.root)
@@ -151,10 +152,7 @@ class LabTools:
         self.coefficients = coefficients
         self.fir_results = results
         title = f"{spec.filter_type} FIR ({window}, {len(indices)} taps)"
-        if selected:
-            self.app.display_signal(output_indices, direct, title, fft_values=fast)
-        else:
-            self.app.display_signal(indices, values, title)
+        self.app.display_signal(plot_indices, plot_values, title, fft_values=fast)
 
     def save_coefficients(self):
         if self.coefficients is None:
@@ -194,25 +192,78 @@ class LabTools:
             messagebox.showerror("Compare signal", str(error), parent=self.root)
             return
 
-        lines = []
-        all_passed = True
-        for label, actual in results.items():
-            passed = compare_signal(expected, actual)
-            lines.append(f"{label}: {'Passed' if passed else 'Failed'}")
-            all_passed = all_passed and passed
-        show_result = messagebox.showinfo if all_passed else messagebox.showwarning
-        show_result("Compare signal", "\n".join(lines), parent=self.root)
+        checks = {label: compare_signal(expected, actual) for label, actual in results.items()}
+        summary = "\n".join(f"{label}: {'Passed' if passed else 'Failed'}" for label, passed in checks.items())
+        show_result = messagebox.showinfo if all(checks.values()) else messagebox.showwarning
+        show_result("Compare signal", summary, parent=self.root)
 
 
-class FIRDialog(simpledialog.Dialog):
-    def body(self, parent):
-        ttk.Label(parent, text="Select one loaded signal to filter or clear the selection to design coefficients.").grid(
-            row=0, column=0, columnspan=2, padx=8, pady=8, sticky="w"
+class LabDialog(tk.Toplevel):
+    def __init__(self, parent, title, action):
+        super().__init__(parent)
+        self.withdraw()
+        self.title(title)
+        self.transient(parent)
+        self.resizable(False, False)
+        self.result = None
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.bind("<Escape>", lambda _event: self.destroy())
+        self.bind("<Return>", self.submit)
+
+        body = ttk.Frame(self, padding=18)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(1, weight=1)
+        ttk.Label(body, text=title, style="Heading.TLabel").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 12),
         )
-        ttk.Label(parent, text="Filter type").grid(row=1, column=0, padx=8, sticky="w")
-        self.filter_type = ttk.Combobox(parent, values=FILTER_TYPES, state="readonly")
+        self.initial_focus = self.build_fields(body)
+        buttons = ttk.Frame(self, padding=(18, 0, 18, 16))
+        buttons.pack(fill="x")
+        ttk.Button(buttons, text=action, style="Accent.TButton", command=self.submit).pack(side="right")
+        ttk.Button(buttons, text="Cancel", command=self.destroy).pack(side="right", padx=(0, 8))
+
+    def show(self):
+        self.tk.call("tk::PlaceWindow", self, "widget", self.master)
+        if not self.winfo_viewable():
+            self.wait_visibility()
+        self.grab_set()
+        self.initial_focus.focus_set()
+        self.wait_window()
+        return self.result
+
+    def submit(self, _event=None):
+        try:
+            self.result = self.read_result()
+        except ValueError as error:
+            messagebox.showerror(self.title(), str(error), parent=self)
+            return
+        self.destroy()
+
+
+class FrequencyDialog(LabDialog):
+    def build_fields(self, parent):
+        ttk.Label(parent, text="Sampling frequency (Hz)").grid(row=1, column=0, sticky="w", padx=(0, 16))
+        self.frequency = ttk.Entry(parent, width=12)
+        self.frequency.grid(row=1, column=1, sticky="ew")
+        return self.frequency
+
+    def read_result(self):
+        try:
+            return float(self.frequency.get())
+        except ValueError as error:
+            raise ValueError("Enter a numeric sampling frequency in hertz.") from error
+
+
+class FIRDialog(LabDialog):
+    def build_fields(self, parent):
+        ttk.Label(
+            parent, text="Select one loaded signal to filter, or clear the selection to design coefficients.",
+            style="Muted.TLabel", wraplength=380,
+        ).grid(row=1, column=0, columnspan=2, pady=(0, 12), sticky="w")
+        ttk.Label(parent, text="Filter type").grid(row=2, column=0, padx=(0, 16), sticky="w")
+        self.filter_type = ttk.Combobox(parent, values=FILTER_TYPES, state="readonly", width=15)
         self.filter_type.current(0)
-        self.filter_type.grid(row=1, column=1, padx=8, pady=3, sticky="ew")
+        self.filter_type.grid(row=2, column=1, pady=4, sticky="ew")
 
         self.fields = []
         labels = (
@@ -222,26 +273,20 @@ class FIRDialog(simpledialog.Dialog):
             "Cutoff or lower cutoff (Hz)",
             "Upper cutoff for band filters (Hz)",
         )
-        for row, label in enumerate(labels, start=2):
-            ttk.Label(parent, text=label).grid(row=row, column=0, padx=8, sticky="w")
-            entry = ttk.Entry(parent)
-            entry.grid(row=row, column=1, padx=8, pady=3, sticky="ew")
+        for row, label in enumerate(labels, start=3):
+            ttk.Label(parent, text=label).grid(row=row, column=0, padx=(0, 16), sticky="w")
+            entry = ttk.Entry(parent, width=15)
+            entry.grid(row=row, column=1, pady=4, sticky="ew")
             self.fields.append(entry)
         return self.filter_type
 
-    def validate(self):
+    def read_result(self):
         filter_type = self.filter_type.get()
         frequency, attenuation, transition, cutoff, upper = (entry.get() for entry in self.fields)
         try:
-            self.result = FIRSpec(
+            return FIRSpec(
                 filter_type, float(frequency), float(attenuation), float(transition), float(cutoff),
                 float(upper) if filter_type.startswith("Band ") else None,
             )
-        except ValueError:
-            messagebox.showerror("FIR specifications", "Enter a number for each required field.", parent=self)
-            return False
-        return True
-
-
-def read_eog_samples(path):
-    return [float(token) for token in path.read_text(encoding="utf-8-sig").split()]
+        except ValueError as error:
+            raise ValueError("Enter a number for each required field.") from error

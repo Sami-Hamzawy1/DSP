@@ -1,3 +1,10 @@
+from pathlib import Path
+
+
+LAB7_FIXTURES = Path(__file__).resolve().parent / "Lab7" / "Correlation Task Files"
+EOG_FIXTURES = LAB7_FIXTURES / "point3 Files"
+
+
 def read_signal_from_file(filename):
     indices, values, _ = read_indexed_signal(filename)
     return indices, values
@@ -38,3 +45,18 @@ def compare_signal(expected, actual, tolerance=0.01):
         abs(reference - value) < tolerance
         for reference, value in zip(expected_values, actual_values)
     )
+
+
+def read_eog_samples(filename):
+    return [float(value) for value in Path(filename).read_text(encoding="utf-8-sig").split()]
+
+
+def read_eog_templates():
+    classes = {}
+    for folder, label in (("Class 1", "Down (Class 1)"), ("Class 2", "Up (Class 2)")):
+        classes[label] = {
+            path: read_eog_samples(path) for path in sorted((EOG_FIXTURES / folder).glob("*.txt"))
+        }
+        if not classes[label]:
+            raise ValueError(f"No training files found for {label}.")
+    return classes

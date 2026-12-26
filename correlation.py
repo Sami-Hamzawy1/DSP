@@ -1,17 +1,27 @@
 from math import hypot, isfinite
 from statistics import mean
 
+from operations import dense_signal
+
+
+def correlate_signals(first, second):
+    first_indices, first_samples, first_periodic = first
+    second_indices, second_samples, second_periodic = second
+    first_start, first_values = dense_signal((first_indices, first_samples))
+    second_start, second_values = dense_signal((second_indices, second_samples))
+    values = normalized_correlation(first_values, second_values, first_periodic and second_periodic)
+    start = second_start - first_start
+    return list(range(start, start + len(values))), values
+
 
 def normalized_correlation(first, second, periodic):
     """Return correlation at nonnegative sample offsets, as in Lab 7."""
-    if not first or not second:
-        raise ValueError("Correlation requires two nonempty signals.")
     if periodic and len(first) != len(second):
         raise ValueError("Periodic signals must have the same number of samples.")
 
     scale = hypot(*first) * hypot(*second)
     if not isfinite(scale) or scale == 0:
-        raise ValueError("Correlation requires finite, nonzero signal energy.")
+        raise ValueError("Use two nonempty signals with finite, nonzero energy.")
 
     result = []
     for lag in range(len(second)):
@@ -30,8 +40,20 @@ def delay_from_correlation(lags, correlation, sampling_frequency):
 
 
 def template_score(samples, templates):
-    """Average the largest normalized correlation for each training signal."""
+    """Average each template's peak correlation after removing the signal baselines."""
+    samples = center_samples(samples)
     return mean(
-        max(normalized_correlation(template, samples, periodic=True))
+        max(normalized_correlation(center_samples(template), samples, periodic=True))
         for template in templates
     )
+
+
+def center_samples(samples):
+    baseline = mean(samples)
+    return [value - baseline for value in samples]
+
+
+def classify_templates(samples, classes):
+    scores = {label: template_score(samples, templates) for label, templates in classes.items()}
+    match = "Tie" if len(set(scores.values())) == 1 else max(scores, key=scores.get)
+    return match, scores
